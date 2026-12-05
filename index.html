@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+<<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
     <meta charset="UTF-8">
@@ -235,6 +235,10 @@
             <form id="profile-edit-form" onsubmit="handleSaveProfile(event)" class="space-y-4 hidden border-t border-[var(--border-color)] pt-4">
                 <input type="hidden" id="profile-edit-id" />
                 <div>
+                    <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Username</label>
+                    <input id="profile-username-input" type="text" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_.-]{3,24}" title="Use 3–24 letters, numbers, periods, underscores, or hyphens." class="w-full px-3 py-2 rounded-xl border theme-input text-sm" />
+                </div>
+                <div>
                     <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Avatar Image URL</label>
                     <input id="profile-avatar-input" type="url" placeholder="https://example.com/image.png" class="w-full px-3 py-2 rounded-xl border theme-input text-sm" oninput="document.getElementById('profile-avatar-preview').src = this.value || 'https://placehold.co/150x150/191921/a1a1aa?text=?'" />
                 </div>
@@ -306,6 +310,7 @@
         let appState = { posts: [], users: [], chatRooms: [], chatMessages: [], bannedEmails: [] };
         let activeSession = null; // { username, isMaster, isAdmin }
         let activeChatRoomId = null;
+        let selectedOversightRoomId = null;
         let currentMainView = 'blog';
         let currentChatTab = 'public';
 
@@ -413,6 +418,37 @@
             renderAll();
         }
 
+        async function refreshSupabaseProfiles() {
+            const { data, error } = await supabase
+                .from('profiles')
+                .select('id, username, avatar, bio, is_admin, blocked, banned');
+            if (error) {
+                console.warn('Supabase profile load failed:', error);
+                return;
+            }
+            appState.users = (data || []).map(profile => ({
+                id: profile.id,
+                username: profile.username,
+                avatar: profile.avatar || '',
+                bio: profile.bio || '',
+                isAdmin: !!profile.is_admin,
+                blocked: !!profile.blocked,
+                banned: !!profile.banned
+            }));
+            renderAll();
+            const manager = document.getElementById('user-manager-modal');
+            if (manager && !manager.classList.contains('hidden')) renderAdminUsers();
+        }
+
+        function setupSupabaseProfiles() {
+            refreshSupabaseProfiles();
+            supabase.channel('nightshard-profiles')
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, refreshSupabaseProfiles)
+                .subscribe((status) => {
+                    if (status === 'CHANNEL_ERROR') console.warn('Supabase profile Realtime subscription failed.');
+                });
+        }
+
         function setupSupabaseBlog() {
             refreshSupabasePosts();
             supabase.channel('nightshard-blog-posts')
@@ -454,6 +490,7 @@
         }
         setupSupabaseChat();
         setupSupabaseBlog();
+        setupSupabaseProfiles();
 
         // Utilities
         function escapeHtml(s) { return String(s||"").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[m])); }
@@ -495,9 +532,18 @@
             else isAdmin = adminCheck === true;
 
             const username = user.user_metadata?.username || (isAdmin ? 'Nightshard' : user.email?.split('@')[0]) || 'User';
-            activeSession = { id: user.id, username, email: user.email || '', isAdmin, blocked: false, authProvider: 'supabase' };
-            appState.users = appState.users.filter(existing => existing.id !== user.id);
-            appState.users.push({ ...activeSession, avatar: user.user_metadata?.avatar || '', bio: user.user_metadata?.bio || '' });
+            const { error: profileError } = await supabase.from('profiles').upsert({
+                id: user.id,
+                username
+            }, { onConflict: 'id', ignoreDuplicates: true });
+            if (profileError) console.warn('Could not ensure Supabase profile exists:', profileError);
+            await refreshSupabaseProfiles();
+
+            const profile = appState.users.find(existing => existing.id === user.id);
+            activeSession = {
+                id: user.id, username: profile?.username || username, email: user.email || '',
+                isAdmin, blocked: !!profile?.blocked, authProvider: 'supabase'
+            };
             sessionStorage.setItem('nightshard_session', JSON.stringify(activeSession));
             closeAuthModal();
             renderAll();
@@ -716,73 +762,52 @@
         // Admin Tools
         window.openUserManagerModal = () => { if(activeSession?.isAdmin) document.getElementById('user-manager-modal').classList.remove('hidden'); renderAdminUsers(); };
         window.closeUserManagerModal = () => document.getElementById('user-manager-modal').classList.add('hidden');
-        window.toggleUser = async (id, field, val) => { 
-            if(!activeSession?.isAdmin) return;
+        window.toggleUser = async (id, field, val) => {
+            if (!activeSession?.isAdmin) return;
             const targetUser = appState.users.find(x => x.id === id);
             if (!targetUser) return;
+            const fieldMap = { isAdmin: 'is_admin', blocked: 'blocked', banned: 'banned' };
+            const dbField = fieldMap[field];
+            if (!dbField) return;
 
-            const normalizedEmail = targetUser.email ? targetUser.email.trim().toLowerCase() : '';
-            if (!appState.bannedEmails) appState.bannedEmails = [];
-
-            if (isP2PMode) {
-                targetUser[field] = val;
-                if (field === 'banned' && normalizedEmail) {
-                    if (val) {
-                        if (!appState.bannedEmails.includes(normalizedEmail)) appState.bannedEmails.push(normalizedEmail);
-                    } else {
-                        appState.bannedEmails = appState.bannedEmails.filter(e => e !== normalizedEmail);
-                    }
-                }
-                broadcastP2PState();
-                renderAll(); renderAdminUsers();
-                showToast(`${targetUser.username} ${field === 'banned' ? (val ? 'banned' : 'unbanned') : field === 'blocked' ? (val ? 'blocked' : 'unblocked') : 'updated'}`);
+            const { error } = await supabase.rpc('admin_set_user_flag', {
+                p_user_id: id,
+                p_field: dbField,
+                p_value: val
+            });
+            if (error) {
+                console.warn('Supabase user update failed:', error);
+                showToast('Could not update user. Check admin permissions and Supabase setup.');
                 return;
             }
-
-            if (db) {
-                await updateDoc(getDocRef('users', id), { [field]: val });
-                if (field === 'banned' && normalizedEmail) {
-                    const banDocId = normalizedEmail.replace(/[^a-z0-9]/g, '_');
-                    if (val) {
-                        await setDoc(getDocRef('bannedEmails', banDocId), { email: normalizedEmail, bannedAt: Date.now() });
-                    } else {
-                        await deleteDoc(getDocRef('bannedEmails', banDocId));
-                    }
-                }
-                showToast(`${targetUser.username} ${field === 'banned' ? (val ? 'banned' : 'unbanned') : field === 'blocked' ? (val ? 'blocked' : 'unblocked') : 'updated'}`);
-            }
+            await refreshSupabaseProfiles();
+            showToast(`${targetUser.username} ${field === 'banned' ? (val ? 'banned' : 'unbanned') : field === 'blocked' ? (val ? 'blocked' : 'unblocked') : 'updated'}`);
         };
 
         window.deleteUser = async (id) => {
-            if(!activeSession?.isAdmin) return;
-            const targetUser = appState.users.find(u => u.id === id);
-            const normalizedEmail = targetUser?.email ? targetUser.email.trim().toLowerCase() : '';
-            if (!appState.bannedEmails) appState.bannedEmails = [];
-
-            if (isP2PMode) {
-                // Keep email blacklisted if the deleted user was banned
-                if (targetUser?.banned && normalizedEmail && !appState.bannedEmails.includes(normalizedEmail)) {
-                    appState.bannedEmails.push(normalizedEmail);
-                }
-                appState.users = appState.users.filter(u => u.id !== id);
-                broadcastP2PState();
-                renderAll(); renderAdminUsers();
-                showToast('User account deleted');
-                return;
-            }
-            if (db) {
-                if (targetUser?.banned && normalizedEmail) {
-                    const banDocId = normalizedEmail.replace(/[^a-z0-9]/g, '_');
-                    await setDoc(getDocRef('bannedEmails', banDocId), { email: normalizedEmail, bannedAt: Date.now() });
-                }
-                await deleteDoc(getDocRef('users', id));
-                showToast('User account deleted');
-            }
+            if (!activeSession?.isAdmin) return;
+            showToast('Deleting a Supabase Auth account requires a trusted server-side admin function; no service key belongs in this page.');
         };
 
         window.openPrivateOversightModal = () => { if(activeSession?.isAdmin) document.getElementById('oversight-modal').classList.remove('hidden'); renderOversight(); };
         window.closePrivateOversightModal = () => document.getElementById('oversight-modal').classList.add('hidden');
-        window.selectOversightRoom = (id) => { document.getElementById('oversight-messages').innerHTML = appState.chatMessages.filter(m=>m.roomId===id).map(m=>`<p><b>${escapeHtml(m.sender)}</b>: ${escapeHtml(m.text)}</p>`).join(''); };
+        window.selectOversightRoom = (id) => {
+            selectedOversightRoomId = id;
+            renderOversightMessages();
+        };
+
+        window.deleteChatMessage = async (id) => {
+            if (!activeSession?.isAdmin || !id) return;
+            const { error } = await supabase.from('chat_messages').delete().eq('id', id);
+            if (error) {
+                console.warn('Supabase message delete failed:', error);
+                showToast('Could not delete message. Check admin permissions and Supabase setup.');
+                return;
+            }
+            await refreshSupabaseChats();
+            if (selectedOversightRoomId) renderOversightMessages();
+            showToast('Message deleted');
+        };
 
         // Profiles
         window.openProfileModal = (username) => {
@@ -825,6 +850,7 @@
                 editForm.classList.remove('hidden');
                 viewMode.classList.add('hidden');
                 document.getElementById('profile-edit-id').value = user.id;
+                document.getElementById('profile-username-input').value = user.username || '';
                 document.getElementById('profile-avatar-input').value = user.avatar || '';
                 document.getElementById('profile-bio-input').value = user.bio || '';
             } else {
@@ -841,32 +867,32 @@
         window.handleSaveProfile = async (e) => {
             e.preventDefault();
             const id = document.getElementById('profile-edit-id').value;
+            const username = document.getElementById('profile-username-input').value.trim();
             const avatar = document.getElementById('profile-avatar-input').value.trim();
             const bio = document.getElementById('profile-bio-input').value.trim();
 
-            if (!id) return; 
-
-            const data = { avatar, bio };
-
-            if (isP2PMode) {
-                const idx = appState.users.findIndex(u => u.id === id);
-                if (idx >= 0) {
-                    Object.assign(appState.users[idx], data);
-                } else if (id === 'admin_nightshard') {
-                    // Create the master admin profile in the mesh
-                    appState.users.push({ id, username: 'Nightshard', email: 'admin@nightshard.local', isAdmin: true, ...data });
-                }
-                broadcastP2PState();
-                closeProfileModal();
-                renderAll();
-                showToast('Profile updated (P2P Mesh)');
+            if (!id) return;
+            if (!/^[A-Za-z0-9_.-]{3,24}$/.test(username)) {
+                showToast('Username must be 3–24 characters using letters, numbers, periods, underscores, or hyphens.');
                 return;
             }
+            if (!activeSession || activeSession.id !== id) return;
 
-            if (!db) return;
-            // Use setDoc with {merge: true} instead of updateDoc so it creates the document if missing!
-            await setDoc(getDocRef('users', id), data, { merge: true });
+            const { error } = await supabase.rpc('save_my_profile', {
+                p_username: username,
+                p_avatar: avatar,
+                p_bio: bio
+            });
+            if (error) {
+                console.warn('Supabase profile save failed:', error);
+                showToast(error.message || 'Could not save profile. Check the Supabase profile setup and policies.');
+                return;
+            }
+            activeSession.username = username;
+            sessionStorage.setItem('nightshard_session', JSON.stringify(activeSession));
+            await refreshSupabaseProfiles();
             closeProfileModal();
+            renderAll();
             showToast('Profile updated');
         };
 
@@ -950,10 +976,11 @@
                         return `
                         <div class="flex gap-2 items-start mb-3">
                             <img src="${avatarUrl}" class="w-6 h-6 rounded-full object-cover mt-0.5 cursor-pointer hover:opacity-80 shadow-sm" onclick="openProfileModal('${m.sender}')" onerror="this.src='https://placehold.co/150x150/191921/a1a1aa?text=?'" />
-                            <div>
-                                <span class="font-bold text-xs cursor-pointer hover:underline ${m.sender==='Nightshard'?'text-[var(--accent)]':''}" onclick="openProfileModal('${m.sender}')">${escapeHtml(m.sender)}</span>
+                            <div class="min-w-0 flex-1">
+                                <span class="font-bold text-xs cursor-pointer hover:underline ${m.sender==='Nightshard'?'text-[var(--accent)]':''}" onclick="openProfileModal('${escapeHtml(m.sender)}')">${escapeHtml(m.sender)}</span>
                                 <span class="text-sm block mt-0.5 text-[var(--text-primary)]">${escapeHtml(m.text)}</span>
                             </div>
+                            ${activeSession?.isAdmin ? `<button onclick="deleteChatMessage('${escapeHtml(m.id)}')" class="text-xs text-red-400 hover:text-red-300" title="Delete message" aria-label="Delete message"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
                         </div>
                     `}).join('');
                     msgs.scrollTop = msgs.scrollHeight;
@@ -986,7 +1013,7 @@
                                 ${u.banned ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/30">Banned</span>' : ''}
                                 ${u.blocked ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">Blocked</span>' : ''}
                             </p>
-                            <p class="text-xs text-[var(--text-secondary)]">${escapeHtml(u.email)}</p>
+                            <p class="text-xs text-[var(--text-secondary)]">Supabase account</p>
                         </div>
                     </div>
                     <div class="flex gap-2 text-[10px] items-center">
@@ -1004,21 +1031,54 @@
         function renderOversight() {
             const priv = appState.chatRooms.filter(r=>r.visibility==='private');
             document.getElementById('oversight-rooms').innerHTML = priv.map(r=>`
-                <button onclick="selectOversightRoom('${r.id}')" class="w-full text-left p-2 rounded border theme-elevated text-xs font-bold">${escapeHtml(r.title)}</button>
+                <button onclick="selectOversightRoom('${escapeHtml(r.id)}')" class="w-full text-left p-2 rounded border theme-elevated text-xs font-bold">${escapeHtml(r.title)}</button>
             `).join('');
+            if (selectedOversightRoomId && priv.some(room => room.id === selectedOversightRoomId)) {
+                renderOversightMessages();
+            } else {
+                selectedOversightRoomId = null;
+                document.getElementById('oversight-messages').innerHTML = '';
+            }
+        }
+
+        function renderOversightMessages() {
+            if (!selectedOversightRoomId) return;
+            document.getElementById('oversight-messages').innerHTML = appState.chatMessages
+                .filter(message => message.roomId === selectedOversightRoomId)
+                .map(message => `<div class="flex items-start justify-between gap-3 border-b border-[var(--border-color)] py-2"><p><b>${escapeHtml(message.sender)}</b>: ${escapeHtml(message.text)}</p>${activeSession?.isAdmin ? `<button onclick="deleteChatMessage('${escapeHtml(message.id)}')" class="text-xs text-red-400 hover:text-red-300" title="Delete message" aria-label="Delete message"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}</div>`)
+                .join('') || '<p class="text-xs text-[var(--text-secondary)]">No messages in this room.</p>';
+            lucide.createIcons();
         }
 
         restoreSupabaseSession();
         renderAll();
     </script>
 
+
+
+
+
 <!-- NIGHTSHARD STUDIOS OTA SYNC CLIENT (AUTO-INJECTED) -->
 <script id="nightshard-ota-runtime">
 (function() {
   const APP_ID = "ns-eclipse-p0hz";
   const APP_NAME = "Nightshard Studios Blog Site";
-  let CURRENT_VERSION = "v1.0.2";
+  let CURRENT_VERSION = "v1.0.5";
   const REMOTE_ENDPOINT = "https://raw.githubusercontent.com/NightshardStudios/Nightshard-Studios-Blog-Site-2/main/nightshard-studios-blog-site-manifest.json";
+  const VERSION_STORAGE_KEY = 'ns_ota_version_' + APP_ID;
+  const APPLIED_VERSIONS_KEY = 'ns_ota_applied_versions_' + APP_ID;
+  let appliedVersions = new Set();
+  try {
+    CURRENT_VERSION = localStorage.getItem(VERSION_STORAGE_KEY) || sessionStorage.getItem(VERSION_STORAGE_KEY) || CURRENT_VERSION;
+    const savedVersions = localStorage.getItem(APPLIED_VERSIONS_KEY) || sessionStorage.getItem(APPLIED_VERSIONS_KEY);
+    if (savedVersions) appliedVersions = new Set(JSON.parse(savedVersions));
+  } catch (e) {
+    try {
+      CURRENT_VERSION = sessionStorage.getItem(VERSION_STORAGE_KEY) || CURRENT_VERSION;
+      const savedVersions = sessionStorage.getItem(APPLIED_VERSIONS_KEY);
+      if (savedVersions) appliedVersions = new Set(JSON.parse(savedVersions));
+    } catch (ignored) {}
+  }
   const INSTANCE_ID = 'node-' + Math.random().toString(36).slice(2, 8);
   const MESH_NAME = 'nightshard_ota_mesh';
 
@@ -1052,12 +1112,28 @@
   }
 
   function applyHotUpdate(payload) {
+    if (!payload) return;
     const incomingId = payload.channelId || payload.appId;
     const incomingHtml = payload.wrappedHtml || payload.html;
-    if (!payload || incomingId !== APP_ID || !incomingHtml) return;
-    if (payload.version === CURRENT_VERSION && !payload.force) return;
+    if (incomingId !== APP_ID || !incomingHtml || !payload.version) return;
+    // Ignore repeated pushes, including pushes flagged as forced by an update hub.
+    if (payload.version === CURRENT_VERSION || appliedVersions.has(payload.version)) return;
 
-    const finalHtml = payload.wrappedHtml ? payload.wrappedHtml : injectSelfIntoHtml(incomingHtml, payload.version);
+    const finalHtml = injectSelfIntoHtml(incomingHtml, payload.version);
+    CURRENT_VERSION = payload.version;
+    appliedVersions.add(payload.version);
+    const versionHistory = JSON.stringify(Array.from(appliedVersions).slice(-50));
+    try {
+      localStorage.setItem(VERSION_STORAGE_KEY, CURRENT_VERSION);
+      localStorage.setItem(APPLIED_VERSIONS_KEY, versionHistory);
+      sessionStorage.setItem(VERSION_STORAGE_KEY, CURRENT_VERSION);
+      sessionStorage.setItem(APPLIED_VERSIONS_KEY, versionHistory);
+    } catch (e) {
+      try {
+        sessionStorage.setItem(VERSION_STORAGE_KEY, CURRENT_VERSION);
+        sessionStorage.setItem(APPLIED_VERSIONS_KEY, versionHistory);
+      } catch (ignored) {}
+    }
     showOtaToast('OTA Update Detected: ' + payload.version, 'Applying update to ' + APP_NAME + '...');
     try {
       sessionStorage.setItem('ns_just_updated_' + APP_ID, payload.version);
