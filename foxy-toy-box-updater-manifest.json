@@ -1,0 +1,8 @@
+{
+  "schema": "nightshard-ota-manifest-v1",
+  "channelId": "ns-vortex-ympm",
+  "appName": "Foxy Toy box updater",
+  "version": "v1.0.1",
+  "updatedAt": "2026-12-02T21:45:50.729Z",
+  "notes": "OTA build update pushed from foxy_toybox_indie_horror_game (1).html"
+}
