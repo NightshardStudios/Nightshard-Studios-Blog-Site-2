@@ -1,0 +1,9 @@
+{
+  "studio": "Nightshard Studios",
+  "channelId": "ns-tester-zpn1",
+  "appName": "tester",
+  "version": "v1.0.0",
+  "updatedAt": "2026-12-15T16:10:13.536Z",
+  "notes": "Initial release (testgame.html)",
+  "html": "<body>\n  <button onclick=\"alert('The button is alive!')\" style=\"padding: 50px; font-size: 24px;\">TEST BUTTON</button>\n</body>"
+}
