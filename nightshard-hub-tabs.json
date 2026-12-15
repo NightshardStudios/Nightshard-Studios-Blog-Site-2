@@ -1,7 +1,7 @@
 {
   "studio": "Nightshard Studios",
   "schema": "nightshard-hub-workspace-v1",
-  "exportedAt": "2026-12-15T16:10:03.466Z",
+  "exportedAt": "2026-12-15T16:10:15.194Z",
   "activeChannelId": "ns-tester-zpn1",
   "channels": [
     {
@@ -147,7 +147,15 @@
         "path": "tester-manifest.json",
         "token": ""
       },
-      "releases": []
+      "releases": [
+        {
+          "version": "v1.0.0",
+          "timestamp": 1797351013536,
+          "fileName": "testgame.html",
+          "notes": "Initial release (testgame.html)",
+          "html": "<body>\n  <button onclick=\"alert('The button is alive!')\" style=\"padding: 50px; font-size: 24px;\">TEST BUTTON</button>\n</body>"
+        }
+      ]
     }
   ]
 }
